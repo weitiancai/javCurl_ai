@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>佳片有约 · 影片管理</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <!-- 登录 -->
+  <div id="login-view" class="login-wrap">
+    <form id="login-form" class="card login-card">
+      <h1>佳片有约 · 影片管理</h1>
+      <p class="sub">请使用 meet-before 账号登录</p>
+      <label>用户名
+        <input id="login-username" type="text" autocomplete="username" required />
+      </label>
+      <label>密码
+        <input id="login-password" type="password" autocomplete="current-password" required />
+      </label>
+      <label class="inline">
+        <input id="login-remember" type="checkbox" /> 记住登录（30 小时）
+      </label>
+      <button type="submit" class="primary">登录</button>
+      <div id="login-error" class="error"></div>
+    </form>
+  </div>
+
+  <!-- 主界面 -->
+  <div id="app-view" class="hidden">
+    <header class="topbar">
+      <div class="brand">佳片有约 · 影片管理</div>
+      <div class="user">
+        <span id="current-user"></span>
+        <button id="logout-btn" class="ghost">退出</button>
+      </div>
+    </header>
+
+    <main class="container">
+      <section class="toolbar">
+        <input id="search-title" type="text" placeholder="按标题搜索（支持部分匹配，如 SSIS-183）" />
+        <button id="search-btn" class="primary">查询</button>
+        <button id="reset-btn" class="ghost">重置</button>
+        <select id="page-size">
+          <option value="10">10 条/页</option>
+          <option value="20">20 条/页</option>
+          <option value="50">50 条/页</option>
+          <option value="100">100 条/页</option>
+        </select>
+        <span class="grow"></span>
+        <button id="add-btn" class="primary">+ 新增</button>
+      </section>
+
+      <section class="table-wrap">
+        <table id="menu-table">
+          <thead>
+            <tr>
+              <th style="width:70px">ID</th>
+              <th>标题</th>
+              <th style="width:130px">归一化番号</th>
+              <th style="width:90px">大小</th>
+              <th style="width:160px">时间</th>
+              <th>路径</th>
+              <th style="width:120px">标签</th>
+              <th style="width:140px">操作</th>
+            </tr>
+          </thead>
+          <tbody id="menu-tbody"></tbody>
+        </table>
+        <div id="empty-tip" class="empty hidden">没有数据</div>
+      </section>
+
+      <section class="pager">
+        <button id="prev-btn" class="ghost">上一页</button>
+        <span id="page-info"></span>
+        <button id="next-btn" class="ghost">下一页</button>
+        <span class="grow"></span>
+        <span id="total-info" class="muted"></span>
+      </section>
+    </main>
+  </div>
+
+  <!-- 新增/编辑弹窗 -->
+  <div id="modal" class="modal hidden">
+    <form id="menu-form" class="card modal-card">
+      <h2 id="modal-title">新增影片</h2>
+      <input id="form-id" type="hidden" />
+      <label>标题 <span class="req">*</span>
+        <input id="form-title" type="text" required placeholder="如 SSIS-183.mp4" />
+      </label>
+      <div class="row">
+        <label>大小
+          <input id="form-size" type="text" placeholder="如 4.86G" />
+        </label>
+        <label>时间
+          <input id="form-time" type="text" placeholder="如 2026-12-27 12:00:00" />
+        </label>
+      </div>
+      <label>路径
+        <input id="form-path" type="text" placeholder="如 /Users/weimeng/Movies/xxx" />
+      </label>
+      <div class="row">
+        <label>标签
+          <input id="form-tag" type="text" placeholder="多个标签用 # 分隔" />
+        </label>
+        <label>文件字节数（可选）
+          <input id="form-fsize" type="number" placeholder="如 5218438912" />
+        </label>
+      </div>
+      <div class="modal-actions">
+        <button type="button" id="cancel-btn" class="ghost">取消</button>
+        <button type="submit" class="primary">保存</button>
+      </div>
+      <div id="form-error" class="error"></div>
+    </form>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="app.js"></script>
+</body>
+</html>

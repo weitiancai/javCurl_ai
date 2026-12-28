@@ -1,0 +1,5 @@
+build/
+logs/
+*.pid
+meet-before-ai.jar
+config.env

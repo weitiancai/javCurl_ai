@@ -1,0 +1,17 @@
+[Unit]
+Description=meet-before-ai 采集去重服务 (port 8081)
+After=network.target mysqld.service
+Wants=mysqld.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/meet-before-ai
+EnvironmentFile=/opt/meet-before-ai/config.env
+ExecStart=/usr/bin/java -Xms128m -Xmx512m -cp /opt/meet-before-ai/meet-before-ai.jar:/opt/meet-before-ai/lib/mysql-connector-java-5.1.49.jar com.example.meetbefore.server.MeetBeforeServer
+Restart=always
+RestartSec=10
+StandardOutput=append:/var/log/meet-before-ai.log
+StandardError=append:/var/log/meet-before-ai.log
+
+[Install]
+WantedBy=multi-user.target
