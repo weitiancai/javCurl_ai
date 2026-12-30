@@ -560,6 +560,15 @@ async def crawl(args):
         seq += 1
     try:
         os.replace(tmp_path, final_path)
+        # macOS：临时文件以 "." 开头会被系统打上 hidden 标志，重命名后不会自动清除，
+        # 不处理的话最终文件在访达（Finder）里看不到。这里显式取消隐藏。
+        try:
+            import stat as _stat
+            _flags = getattr(os.stat(final_path), "st_flags", 0)
+            if _flags & getattr(_stat, "UF_HIDDEN", 0):
+                os.chflags(final_path, _flags & ~_stat.UF_HIDDEN)
+        except (AttributeError, OSError):
+            pass
         with open(final_path, encoding="utf-8") as f:
             n = sum(1 for _ in f)
         log(f"结果已保存到: {os.path.abspath(final_path)}（{n} 条）", "SUCCESS")
