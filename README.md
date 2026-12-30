@@ -236,14 +236,38 @@ python3 javCrul_ai.py --dry-run              # 只跑不写服务器
 |---|---|---|
 | `--pages` | 30 | 抓取页数 |
 | `--concurrency` | 10 | 并发数 |
-| `--min-score` | 4.0 | 最低评分（严格大于） |
+| `--min-score` | 4.5 | 最低评分（严格大于） |
 | `--min-count` | 600 | 最低评价人数（严格大于） |
 | `--proxy` | 空 | 代理，如 `http://127.0.0.1:7897`（或环境变量 `JAVCRUL_PROXY`） |
+| `--rps` | 4.0 | 全局限速：每秒最多请求数，0=不限速（建议 2~5） |
+| `--min-interval` | 0 | 两次请求最小间隔（秒），0 表示由 `--rps` 换算 |
+| `--delay` | 0 | 每次请求前额外等待（秒），想更慢就加 |
+| `--cooldown` | 20 | 某个请求被 429 后，**所有任务**一起暂停的秒数 |
+| `--max-retries` | 5 | 单个请求最大重试次数 |
 | `--output-dir` | output | 结果目录 |
 | `--api-base` | `http://YOUR_SERVER:9099` | 去重服务地址（或环境变量 `JAVCRUL_API_BASE`） |
 | `--batch-size` | 100 | 每次批量判断/保存条数 |
 | `--api-key` | 空 | 服务端配了 `CRAWLER_API_KEY` 时填（或环境变量 `JAVCRUL_API_KEY`） |
 | `--dry-run` | 关 | 只抓取不写服务器 |
+
+### 限速控制
+
+内置全局限速器（所有并发任务共用）：`--rps` 控制每秒请求数、`--delay` 额外放慢、
+`--cooldown` 让所有任务在遇到 429 时一起暂停；被限流后自动拉大间隔，成功后逐步恢复，
+并优先遵守 `Retry-After`。运行结束会打印限流统计。
+
+```bash
+python3 javCrul_ai.py --rps 2                 # 慢速稳妥
+python3 javCrul_ai.py --rps 4 --delay 0.3     # 默认再慢一点
+python3 javCrul_ai.py --rps 0                 # 关闭限速（不推荐）
+```
+
+### 去重安全
+
+批量判断接口自动重试 3 次；仍失败则降级为逐条 `GET /api/exists`；
+逐条也失败或去重结果未覆盖全部标题时，**直接中止运行且不生成结果文件**
+（不会把"接口不可用"当成"未采集"）。命中去重的标题会在日志中打印
+`跳过 <标题> ← 库中已存在: <menu 中的标题> [EXACT/FULLTEXT/LIKE]`。
 
 服务端不可用时（404/401/连不上），采集端会**自动降级**为逐条 `GET /api/exists`，并跳过写入记录。
 

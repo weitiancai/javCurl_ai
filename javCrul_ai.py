@@ -8,12 +8,15 @@ JavDB 采集端（AI 优化版） - 佳片有约
   2. 采集记录通过 POST /api/crawler/need-view/batch-save 写入服务器（标题 + 磁力 + 来源页）。
   3. 本地按“归一化番号”做运行内去重（规则与服务端 CodeNormalizer 保持一致）。
   4. 服务端未升级时自动降级为旧的 /api/exists 逐条判断（并提示），保证随时可跑。
-  5. 其余保持不变：默认前 30 页 / 10 并发（可配置）、评分与人数过滤、
+  5. 默认前 30 页 / 10 并发（可配置）、评分 > 4.5 且评价人数 > 600 过滤，
      只输出并保存成功提取到 magnet 的条目、结果文件按结束时间命名。
+  6. 内置全局限速器：控制每秒请求数、429 全局冷却与自适应降速，避免被站点限流。
 
 用法：
-  python3 javCrul_ai.py                                   # 默认 30 页 / 10 并发
+  python3 javCrul_ai.py                                   # 默认 30 页 / 10 并发 / 4 rps
   python3 javCrul_ai.py --pages 5 --concurrency 3
+  python3 javCrul_ai.py --rps 2 --delay 0.5               # 更慢：每秒 2 个请求 + 每次再等 0.5s
+  python3 javCrul_ai.py --rps 0                           # 关闭限速（不推荐）
   python3 javCrul_ai.py --pages 1 --min-count 0 --min-score 0 --dry-run
   python3 javCrul_ai.py --api-base http://127.0.0.1:8083   # 在服务器本机调试时直连新服务
 """
@@ -35,8 +38,12 @@ from bs4 import BeautifulSoup
 
 DEFAULT_PAGES = 30                      # 抓取页数（前 N 页）
 DEFAULT_CONCURRENCY = 10                # 并发数
-DEFAULT_MIN_SCORE = 4.0                 # 最低评分（严格大于）
+DEFAULT_MIN_SCORE = 4.5                 # 最低评分（严格大于）
 DEFAULT_MIN_COUNT = 600                 # 最低评价人数（严格大于）
+DEFAULT_RPS = 4.0                       # 全局限速：每秒最多请求数（0 = 不限速）
+DEFAULT_MIN_INTERVAL = 0.0              # 两次请求最小间隔（秒，0 = 由 --rps 换算）
+DEFAULT_DELAY = 0.0                     # 每次请求前额外等待（秒）
+DEFAULT_COOLDOWN = 20.0                 # 遇到 429 时全局暂停（秒）
 DEFAULT_PROXY = os.environ.get("JAVCRUL_PROXY", "")
 DEFAULT_OUTPUT_DIR = "output"           # 结果目录，文件名 magnet_YYYYmmdd_HHMMSS.txt
 # 默认走 nginx 9099（服务器安全组只放行了 9099/8081，8083 仅本机可访问）
@@ -204,13 +211,61 @@ def extract_magnet_from_html(html):
     return None
 
 
+
+# ==================== 限速控制 ====================
+
+class RateLimiter:
+    """
+    全局限速器（所有并发任务共用一个实例）：
+      - rps / min_interval：限制全局每秒请求数，避免把站点打限流
+      - cooldown：某个请求被 429 后，所有任务一起暂停（避免边退避边继续打）
+      - 自适应：被限流后自动拉大请求间隔，成功后逐步恢复
+    """
+
+    def __init__(self, rps=0.0, min_interval=0.0, cooldown=20.0, max_interval=10.0):
+        base = float(min_interval or 0.0)
+        if rps and rps > 0:
+            base = max(base, 1.0 / float(rps))
+        self.base_interval = base
+        self.interval = base
+        self.max_interval = max(float(max_interval), base)
+        self.cooldown = float(cooldown)
+        self._next_time = 0.0
+        self._lock = asyncio.Lock()
+        self.rate_limited = 0   # 累计 429 次数
+
+    async def acquire(self):
+        """排队领取一个请求名额（按全局间隔错峰）"""
+        async with self._lock:
+            now = time.monotonic()
+            wait = max(self._next_time - now, 0.0)
+            self._next_time = max(now, self._next_time) + self.interval
+        if wait > 0:
+            await asyncio.sleep(wait)
+
+    def on_success(self):
+        if self.interval > self.base_interval:
+            self.interval = max(self.base_interval, self.interval * 0.9)
+
+    def on_rate_limited(self, retry_after=None):
+        self.rate_limited += 1
+        pause = float(retry_after) if retry_after else self.cooldown
+        self._next_time = max(self._next_time, time.monotonic() + pause)
+        self.interval = min(max(self.interval * 1.5, self.base_interval), self.max_interval)
+
 # ==================== 网络请求 ====================
 
-async def fetch_html(session, url, semaphore, tag="", proxy=None):
-    """带重试、429 退避与并发控制的网页抓取"""
-    for attempt in range(1, MAX_RETRIES + 1):
+async def fetch_html(session, url, semaphore, tag="", proxy=None,
+                     limiter=None, delay=0.0, max_retries=MAX_RETRIES):
+    """带重试、429 退避、全局限速与并发控制的网页抓取"""
+    for attempt in range(1, max_retries + 1):
         try:
-            await asyncio.sleep(random.uniform(0.1, 0.35))  # 抖动，分散请求峰值
+            if limiter is not None:
+                await limiter.acquire()          # 全局限速：按间隔错峰发请求
+            if delay > 0:
+                await asyncio.sleep(delay)       # 额外放慢
+            else:
+                await asyncio.sleep(random.uniform(0.05, 0.25))  # 抖动，分散峰值
             async with semaphore:
                 async with session.get(
                     url,
@@ -219,12 +274,16 @@ async def fetch_html(session, url, semaphore, tag="", proxy=None):
                     proxy=proxy,
                 ) as resp:
                     if resp.status == 200:
+                        if limiter is not None:
+                            limiter.on_success()
                         return await resp.text(errors="ignore")
                     if resp.status == 429:
                         retry_after = resp.headers.get("Retry-After")
-                        wait = float(retry_after) if (retry_after or "").isdigit() else min(2 ** attempt, 12)
-                        if attempt < MAX_RETRIES:
-                            log(f"{tag} 被限流(429)，{wait:.0f}s 后重试: {url}", "WARN")
+                        wait = float(retry_after) if (retry_after or "").isdigit() else min(2 ** attempt, 30)
+                        if limiter is not None:
+                            limiter.on_rate_limited(wait)   # 全局冷却 + 自适应降速
+                        if attempt < max_retries:
+                            log(f"{tag} 被限流(429)，全局暂停 {wait:.0f}s 后重试: {url}", "WARN")
                             await asyncio.sleep(wait)
                             continue
                         log(f"{tag} 被限流(429)，已达最大重试: {url}", "WARN")
@@ -234,36 +293,54 @@ async def fetch_html(session, url, semaphore, tag="", proxy=None):
             log(f"{tag} 请求超时: {url} (第 {attempt} 次)", "WARN")
         except Exception as e:
             log(f"{tag} 请求失败: {url} -> {e} (第 {attempt} 次)", "WARN")
-        if attempt < MAX_RETRIES:
+        if attempt < max_retries:
             await asyncio.sleep(1.5 * attempt)
     return ""
 
 
+API_RETRIES = 3                        # 接口调用重试次数（应对偶发 502/超时）
+
+
 async def api_post(session, url, payload, api_key, tag=""):
-    """调用服务端接口，返回 (状态码, 响应体文本)"""
+    """调用服务端接口，返回 (状态码, 响应体文本)；失败会自动重试"""
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["X-API-Key"] = api_key
-    try:
-        async with session.post(
-            url,
-            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers=headers,
-            timeout=aiohttp.ClientTimeout(total=API_TIMEOUT),
-        ) as resp:
-            return resp.status, await resp.text(errors="ignore")
-    except Exception as e:
-        log(f"{tag} 接口调用失败 {url} -> {e}", "WARN")
-        return 0, ""
+    status, text = 0, ""
+    for attempt in range(1, API_RETRIES + 1):
+        try:
+            async with session.post(
+                url,
+                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                headers=headers,
+                timeout=aiohttp.ClientTimeout(total=API_TIMEOUT),
+            ) as resp:
+                status, text = resp.status, await resp.text(errors="ignore")
+                if status == 200:
+                    return status, text
+                log(f"{tag} 接口返回 HTTP {status}（第 {attempt}/{API_RETRIES} 次）", "WARN")
+        except Exception as e:
+            log(f"{tag} 接口调用失败 {url} -> {e}（第 {attempt}/{API_RETRIES} 次）", "WARN")
+        if attempt < API_RETRIES:
+            await asyncio.sleep(1.5 * attempt)
+    return status, text
 
 
 async def api_get(session, url, params, tag=""):
-    try:
-        async with session.get(url, params=params, timeout=aiohttp.ClientTimeout(total=20)) as resp:
-            return resp.status, await resp.text(errors="ignore")
-    except Exception as e:
-        log(f"{tag} 接口调用失败 {url} -> {e}", "WARN")
-        return 0, ""
+    """GET 接口，返回 (状态码, 响应体文本)；失败会自动重试"""
+    status, text = 0, ""
+    for attempt in range(1, API_RETRIES + 1):
+        try:
+            async with session.get(url, params=params, timeout=aiohttp.ClientTimeout(total=20)) as resp:
+                status, text = resp.status, await resp.text(errors="ignore")
+                if status == 200:
+                    return status, text
+                log(f"{tag} 接口返回 HTTP {status}（第 {attempt}/{API_RETRIES} 次）", "WARN")
+        except Exception as e:
+            log(f"{tag} 接口调用失败 {url} -> {e}（第 {attempt}/{API_RETRIES} 次）", "WARN")
+        if attempt < API_RETRIES:
+            await asyncio.sleep(1.5 * attempt)
+    return status, text
 
 
 # ==================== 去重 ====================
@@ -271,11 +348,11 @@ async def api_get(session, url, params, tag=""):
 async def check_titles_batch(session, titles, args, semaphore):
     """
     批量判断标题是否已采集。
-    返回 (exists_map, legacy_mode)：
-      exists_map: {title: bool}
+    返回 (info_map, legacy_mode)：
+      info_map: {title: {"exists": bool, "matchType": str, "matchedTitle": str|None}}
       legacy_mode: True 表示服务端不支持批量接口，已降级为逐条 /api/exists
     """
-    exists_map = {}
+    info_map = {}
     legacy_mode = False
     url = args.api_base.rstrip("/") + "/api/crawler/check/batch"
 
@@ -286,36 +363,63 @@ async def check_titles_batch(session, titles, args, semaphore):
             try:
                 data = json.loads(text)
                 for item in data.get("results", []):
-                    exists_map[item.get("input")] = bool(item.get("exists"))
+                    info_map[item.get("input")] = {
+                        "exists": bool(item.get("exists")),
+                        "matchType": item.get("matchType"),
+                        "matchedTitle": item.get("matchedTitle"),
+                    }
                 log(f"批量判断 {len(chunk)} 条：已存在 {data.get('existsCount')} 条，"
                     f"耗时 {data.get('elapsedMs')}ms", "INFO")
                 continue
             except Exception as e:
                 log(f"批量判断响应解析失败: {e}", "WARN")
-        if status in (0, 401, 404, 405, 500):
-            log(f"批量判断接口不可用（HTTP {status}），降级为旧版逐条 /api/exists", "WARN")
-            legacy_mode = True
-            break
-        log(f"批量判断返回 HTTP {status}: {text[:200]}", "ERROR")
+        # 任何非 200 都降级为逐条判断；绝不能把“请求失败”当成“未采集”
+        log(f"批量判断接口不可用（HTTP {status}），降级为旧版逐条 /api/exists", "WARN")
+        legacy_mode = True
+        break
 
     if legacy_mode:
-        exists_map = await check_titles_legacy(session, titles, args, semaphore)
-    return exists_map, legacy_mode
+        info_map = await check_titles_legacy(session, titles, args, semaphore)
+    ensure_all_checked(titles, info_map)
+    return info_map, legacy_mode
+
+
+def ensure_all_checked(titles, info_map):
+    """去重结果必须覆盖全部标题，否则中止（避免把已采集的影片重复输出）"""
+    missing = [t for t in titles if t not in info_map]
+    if missing:
+        raise RuntimeError(
+            f"去重结果不完整：{len(missing)}/{len(titles)} 条未判断成功，"
+            f"为避免重复采集已中止（示例: {missing[:5]}）"
+        )
 
 
 async def check_titles_legacy(session, titles, args, semaphore):
     """旧版逐条判断（服务端未升级时的兜底）"""
     url = args.api_base.rstrip("/") + "/api/exists"
-    exists_map = {}
+    info_map = {}
+    failures = []
 
     async def one(title):
         async with semaphore:
             status, text = await api_get(session, url, {"title": title}, tag="[逐条判断]")
-            exists_map[title] = (status == 200 and text.strip().lower() == "true")
+            if status != 200:
+                failures.append((title, status))
+                return
+            info_map[title] = {
+                "exists": text.strip().lower() == "true",
+                "matchType": "LEGACY",
+                "matchedTitle": None,
+            }
 
     await asyncio.gather(*(one(t) for t in titles), return_exceptions=True)
-    log(f"逐条判断完成 {len(exists_map)} 条", "INFO")
-    return exists_map
+    if failures:
+        raise RuntimeError(
+            f"逐条去重失败 {len(failures)}/{len(titles)} 条（首个 HTTP {failures[0][1]}），"
+            f"为避免重复采集已中止"
+        )
+    log(f"逐条判断完成 {len(info_map)} 条", "INFO")
+    return info_map
 
 
 # ==================== 主流程 ====================
@@ -323,6 +427,7 @@ async def check_titles_legacy(session, titles, args, semaphore):
 async def crawl(args):
     semaphore = asyncio.Semaphore(args.concurrency)
     proxy = args.proxy or None
+    limiter = RateLimiter(rps=args.rps, min_interval=args.min_interval, cooldown=args.cooldown)
 
     # 结果文件：先写临时文件，结束时按“结束时间(到秒)”重命名
     os.makedirs(args.output_dir, exist_ok=True)
@@ -337,10 +442,14 @@ async def crawl(args):
     async with aiohttp.ClientSession(connector=connector, trust_env=True) as session:
         # ---------- 阶段 1：并发抓取列表页 ----------
         log(f"开始抓取前 {args.pages} 页，并发数 {args.concurrency}，代理: {proxy or '无'}", "INFO")
+        log(f"筛选条件：评分 > {args.min_score} 且 评价人数 > {args.min_count}", "INFO")
+        log(f"限速：{args.rps if args.rps > 0 else '不限'} rps（最小间隔 {limiter.base_interval:.2f}s），"
+            f"每次额外等待 {args.delay:.2f}s，429 全局冷却 {args.cooldown:.0f}s", "INFO")
         page_urls = [f"{BASE_URL}{i}" for i in range(1, args.pages + 1)]
 
         async def fetch_list(page_url, idx):
-            html = await fetch_html(session, page_url, semaphore, tag=f"[列表 {idx}]", proxy=proxy)
+            html = await fetch_html(session, page_url, semaphore, tag=f"[列表 {idx}]", proxy=proxy,
+                                    limiter=limiter, delay=args.delay, max_retries=args.max_retries)
             items = parse_list_page(html, args.min_score, args.min_count)
             log(f"[列表 {idx}/{args.pages}] 符合评分条件的条目 {len(items)} 个", "INFO")
             return items
@@ -369,17 +478,33 @@ async def crawl(args):
         # ---------- 阶段 2：批量去重（服务端只查 menu = 已下载入库） ----------
         t1 = time.time()
         titles = [t for t, _ in candidates]
-        exists_map, legacy_mode = await check_titles_batch(session, titles, args, semaphore)
-        todo = [(t, u) for t, u in candidates if not exists_map.get(t, False)]
-        log(f"去重完成：待抓取详情 {len(todo)} 个（已存在/跳过 {len(candidates) - len(todo)} 个），"
+        try:
+            info_map, legacy_mode = await check_titles_batch(session, titles, args, semaphore)
+        except Exception as e:
+            log(f"去重失败：{e}", "ERROR")
+            log("已中止本次运行，未生成结果文件（避免把已采集的影片重复输出）", "ERROR")
+            out_fp.close()
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+            raise
+        todo = [(t, u) for t, u in candidates if not info_map.get(t, {}).get("exists", False)]
+        skipped = [(t, info_map.get(t, {})) for t, _ in candidates if info_map.get(t, {}).get("exists", False)]
+        log(f"去重完成：待抓取详情 {len(todo)} 个（已存在/跳过 {len(skipped)} 个），"
             f"耗时 {time.time() - t1:.1f}s", "SUCCESS")
+        if skipped:
+            log(f"去重命中（已采集，跳过）共 {len(skipped)} 个，前 {min(15, len(skipped))} 个示例：", "INFO")
+            for t, info in skipped[:15]:
+                log(f"  跳过 {t}  ←  库中已存在: {info.get('matchedTitle') or '?'}  [{info.get('matchType')}]", "INFO")
 
         # ---------- 阶段 3：并发抓取详情页提取 magnet ----------
         t2 = time.time()
         found = []  # (title, detail_url, magnet)
 
         async def handle_detail(title, detail_url):
-            html = await fetch_html(session, detail_url, semaphore, tag="[详情]", proxy=proxy)
+            html = await fetch_html(session, detail_url, semaphore, tag="[详情]", proxy=proxy,
+                                    limiter=limiter, delay=args.delay, max_retries=args.max_retries)
             magnet = extract_magnet_from_html(html)
             if not magnet:
                 return None  # 提取不到 magnet 的不输出、不入库
@@ -441,6 +566,7 @@ async def crawl(args):
     except Exception as e:
         log(f"结果文件重命名失败: {e}", "ERROR")
 
+    log(f"限流统计：429 共 {limiter.rate_limited} 次，结束时请求间隔 {limiter.interval:.2f}s", "INFO")
     log(f"全部完成，总耗时 {time.time() - t0:.1f}s", "SUCCESS")
     return found
 
@@ -455,6 +581,16 @@ def build_parser():
     p.add_argument("--min-count", type=int, default=DEFAULT_MIN_COUNT,
                    help=f"最低评价人数，严格大于（默认 {DEFAULT_MIN_COUNT}）")
     p.add_argument("--proxy", default=DEFAULT_PROXY, help="代理地址，例如 http://127.0.0.1:7897")
+    p.add_argument("--rps", type=float, default=DEFAULT_RPS,
+                   help=f"全局限速：每秒最多请求数，0=不限速（默认 {DEFAULT_RPS}）")
+    p.add_argument("--min-interval", type=float, default=DEFAULT_MIN_INTERVAL,
+                   help="两次请求最小间隔秒数（默认 0，由 --rps 换算）")
+    p.add_argument("--delay", type=float, default=DEFAULT_DELAY,
+                   help=f"每次请求前额外等待秒数（默认 {DEFAULT_DELAY}）")
+    p.add_argument("--cooldown", type=float, default=DEFAULT_COOLDOWN,
+                   help=f"遇到 429 时全局暂停秒数（默认 {DEFAULT_COOLDOWN}）")
+    p.add_argument("--max-retries", type=int, default=MAX_RETRIES,
+                   help=f"单请求最大重试次数（默认 {MAX_RETRIES}）")
     p.add_argument("--output-dir", default=DEFAULT_OUTPUT_DIR,
                    help=f"磁力链接输出目录（默认 {DEFAULT_OUTPUT_DIR}，文件名 magnet_YYYYmmdd_HHMMSS.txt）")
     p.add_argument("--api-base", default=DEFAULT_API_BASE,
